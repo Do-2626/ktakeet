@@ -1,0 +1,424 @@
+import React, { useEffect, useMemo, useState } from "react";
+
+type Expense = { id: string; date: string; item: string; amount: number; payer: string };
+type Withdrawal = { id: string; date: string; person: string; count: number; weight: number; note: string };
+type Death = { id: string; date: string; count: number; note: string };
+
+type SettingsValue = { initialCount: number; partners: string[] };
+
+async function callApi(action: string, args: Record<string, unknown>) {
+  const storageKey = `rtl50:${String(args.collection || "")}`;
+  const readRecords = (): Array<{ id: string; value: unknown }> => {
+    try {
+      return JSON.parse(localStorage.getItem(storageKey) || "[]");
+    } catch {
+      return [];
+    }
+  };
+  const writeRecords = (records: Array<{ id: string; value: unknown }>) => {
+    localStorage.setItem(storageKey, JSON.stringify(records));
+  };
+
+  if (action === "records.list") {
+    return { records: readRecords() };
+  }
+  if (action === "records.create") {
+    const records = readRecords();
+    const id = String(args.idempotency_key || uid("record"));
+    const record = { id, value: args.value };
+    writeRecords([...records, record]);
+    return record;
+  }
+  if (action === "records.replace") {
+    const records = readRecords();
+    const id = String(args.id);
+    writeRecords(records.map((record) => record.id === id ? { id, value: args.value } : record));
+    return { id, value: args.value };
+  }
+  if (action === "records.delete") {
+    const id = String(args.id);
+    writeRecords(readRecords().filter((record) => record.id !== id));
+    return { id };
+  }
+  throw new Error("عملية غير مدعومة");
+}
+
+function today() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function fmt(n: number, decimals = 2) {
+  if (!Number.isFinite(n)) return "0";
+  return n.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+}
+function fmtInt(n: number) {
+  return Math.round(n).toLocaleString("en-US");
+}
+function uid(prefix: string) {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+const DEFAULT_PARTNERS = ["بابا", "الام", "محمود", "محمد"];
+
+export default function App() {
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const [settingsId, setSettingsId] = useState<string | null>(null);
+  const [initialCount, setInitialCount] = useState(50);
+  const [partners, setPartners] = useState<string[]>(DEFAULT_PARTNERS);
+  const [draftInitial, setDraftInitial] = useState("50");
+  const [draftPartners, setDraftPartners] = useState<string[]>(DEFAULT_PARTNERS);
+
+  const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [withdrawals, setWithdrawals] = useState<Withdrawal[]>([]);
+  const [deaths, setDeaths] = useState<Death[]>([]);
+
+  const [expDate, setExpDate] = useState(today());
+  const [expItem, setExpItem] = useState("");
+  const [expAmount, setExpAmount] = useState("");
+  const [expPayer, setExpPayer] = useState(DEFAULT_PARTNERS[0]);
+
+  const [wDate, setWDate] = useState(today());
+  const [wPerson, setWPerson] = useState(DEFAULT_PARTNERS[0]);
+  const [wCount, setWCount] = useState("");
+  const [wWeight, setWWeight] = useState("");
+  const [wNote, setWNote] = useState("");
+
+  const [dDate, setDDate] = useState(today());
+  const [dCount, setDCount] = useState("");
+  const [dNote, setDNote] = useState("");
+
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  async function reloadAll() {
+    const [s, e, w, d] = await Promise.all([
+      callApi("records.list", { collection: "settings" }),
+      callApi("records.list", { collection: "expenses" }),
+      callApi("records.list", { collection: "withdrawals" }),
+      callApi("records.list", { collection: "deaths" }),
+    ]);
+    const sRec = (s.records || [])[0];
+    if (sRec) {
+      const v = sRec.value as SettingsValue;
+      setSettingsId(sRec.id);
+      const init = Number(v.initialCount) || 0;
+      const parts = Array.isArray(v.partners) && v.partners.length ? v.partners.map(String) : DEFAULT_PARTNERS;
+      setInitialCount(init);
+      setPartners(parts);
+      setDraftInitial(String(init));
+      setDraftPartners(parts);
+      if (parts[0]) { setExpPayer(parts[0]); setWPerson(parts[0]); }
+    }
+    setExpenses((e.records || []).map((r: any) => ({ id: r.id, ...(r.value as Omit<Expense, "id">) })));
+    setWithdrawals((w.records || []).map((r: any) => ({ id: r.id, ...(r.value as Omit<Withdrawal, "id">) })));
+    setDeaths((d.records || []).map((r: any) => ({ id: r.id, ...(r.value as Omit<Death, "id">) })));
+  }
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        await reloadAll();
+        if (alive) setLoadError(null);
+      } catch (err) {
+        if (alive) setLoadError(err instanceof Error ? err.message : "تعذر تحميل البيانات");
+      } finally {
+        if (alive) setLoading(false);
+      }
+    })();
+    return () => { alive = false; };
+  }, []);
+
+  const totals = useMemo(() => {
+    const totalExpenses = expenses.reduce((s, x) => s + (Number(x.amount) || 0), 0);
+    const totalWeight = withdrawals.reduce((s, x) => s + (Number(x.weight) || 0), 0);
+    const totalWithdrawn = withdrawals.reduce((s, x) => s + (Number(x.count) || 0), 0);
+    const totalDead = deaths.reduce((s, x) => s + (Number(x.count) || 0), 0);
+    const remaining = initialCount - totalWithdrawn - totalDead;
+    const costPerKg = totalWeight > 0 ? totalExpenses / totalWeight : 0;
+    return { totalExpenses, totalWeight, totalWithdrawn, totalDead, remaining, costPerKg };
+  }, [expenses, withdrawals, deaths, initialCount]);
+
+  const settlement = useMemo(() => {
+    return partners.map((name) => {
+      const paid = expenses.filter((x) => x.payer === name).reduce((s, x) => s + (Number(x.amount) || 0), 0);
+      const weight = withdrawals.filter((x) => x.person === name).reduce((s, x) => s + (Number(x.weight) || 0), 0);
+      const cost = weight * totals.costPerKg;
+      const diff = paid - cost;
+      return { name, paid, weight, cost, diff };
+    });
+  }, [partners, expenses, withdrawals, totals.costPerKg]);
+
+  async function saveSettings() {
+    const cleaned = draftPartners.map((p) => p.trim()).filter(Boolean);
+    if (cleaned.length === 0) { setFormError("اكتب اسم شريك واحد على الأقل."); return; }
+    const init = Number(draftInitial);
+    if (!Number.isFinite(init) || init < 0) { setFormError("اكتب العدد الابتدائي بشكل صحيح."); return; }
+    setFormError(null); setMessage(null); setSaving(true);
+    try {
+      const value = { initialCount: init, partners: cleaned };
+      if (settingsId) {
+        await callApi("records.replace", { collection: "settings", id: settingsId, value });
+      } else {
+        const created: any = await callApi("records.create", { collection: "settings", value, idempotency_key: uid("settings") });
+        setSettingsId(created.id);
+      }
+      setInitialCount(init); setPartners(cleaned);
+      if (cleaned[0]) { setExpPayer(cleaned[0]); setWPerson(cleaned[0]); }
+      setMessage("تم حفظ الأسماء والعدد الابتدائي.");
+    } catch (e) {
+      setFormError(e instanceof Error ? e.message : "تعذر الحفظ");
+    } finally { setSaving(false); }
+  }
+
+  async function addExpense() {
+    const amount = Number(expAmount);
+    if (!expDate || !expItem.trim() || !Number.isFinite(amount) || amount <= 0 || !expPayer) {
+      setFormError("أكمل بيانات المصروف: التاريخ والبند ومبلغ أكبر من صفر ومين دفع."); return;
+    }
+    setFormError(null); setMessage(null); setSaving(true);
+    try {
+      const value = { date: expDate, item: expItem.trim(), amount, payer: expPayer };
+      const created: any = await callApi("records.create", { collection: "expenses", value, idempotency_key: uid("expense") });
+      setExpenses((p) => [{ id: created.id, ...value }, ...p]);
+      setExpItem(""); setExpAmount(""); setExpDate(today());
+      setMessage("تمت إضافة المصروف.");
+    } catch (e) { setFormError(e instanceof Error ? e.message : "تعذر الإضافة"); }
+    finally { setSaving(false); }
+  }
+
+  async function addWithdrawal() {
+    const count = Number(wCount);
+    const weight = Number(wWeight);
+    if (!wDate || !wPerson || !Number.isFinite(count) || count <= 0 || !Number.isFinite(weight) || weight <= 0) {
+      setFormError("أكمل بيانات السحب: التاريخ ومين سحب وعدد أكبر من صفر ووزن أكبر من صفر."); return;
+    }
+    setFormError(null); setMessage(null); setSaving(true);
+    try {
+      const value = { date: wDate, person: wPerson, count, weight, note: wNote.trim() };
+      const created: any = await callApi("records.create", { collection: "withdrawals", value, idempotency_key: uid("withdrawal") });
+      setWithdrawals((p) => [{ id: created.id, ...value }, ...p]);
+      setWCount(""); setWWeight(""); setWNote(""); setWDate(today());
+      setMessage("تمت إضافة السحب.");
+    } catch (e) { setFormError(e instanceof Error ? e.message : "تعذر الإضافة"); }
+    finally { setSaving(false); }
+  }
+
+  async function addDeath() {
+    const count = Number(dCount);
+    if (!dDate || !Number.isFinite(count) || count <= 0) {
+      setFormError("أكمل بيانات النافق: التاريخ وعدد أكبر من صفر."); return;
+    }
+    setFormError(null); setMessage(null); setSaving(true);
+    try {
+      const value = { date: dDate, count, note: dNote.trim() };
+      const created: any = await callApi("records.create", { collection: "deaths", value, idempotency_key: uid("death") });
+      setDeaths((p) => [{ id: created.id, ...value }, ...p]);
+      setDCount(""); setDNote(""); setDDate(today());
+      setMessage("تمت إضافة النافق.");
+    } catch (e) { setFormError(e instanceof Error ? e.message : "تعذر الإضافة"); }
+    finally { setSaving(false); }
+  }
+
+  async function deleteRow(collection: string, id: string) {
+    setFormError(null); setMessage(null);
+    try {
+      await callApi("records.delete", { collection, id });
+      if (collection === "expenses") setExpenses((p) => p.filter((x) => x.id !== id));
+      if (collection === "withdrawals") setWithdrawals((p) => p.filter((x) => x.id !== id));
+      if (collection === "deaths") setDeaths((p) => p.filter((x) => x.id !== id));
+      setMessage("تم الحذف.");
+    } catch (e) { setFormError(e instanceof Error ? e.message : "تعذر الحذف"); }
+  }
+
+  async function clearAll() {
+    setSaving(true); setFormError(null);
+    try {
+      const cols = ["expenses", "withdrawals", "deaths", "settings"];
+      for (const col of cols) {
+        const data: any = await callApi("records.list", { collection: col });
+        for (const r of data.records || []) {
+          await callApi("records.delete", { collection: col, id: r.id });
+        }
+      }
+      setExpenses([]); setWithdrawals([]); setDeaths([]);
+      setSettingsId(null); setInitialCount(50); setPartners(DEFAULT_PARTNERS);
+      setDraftInitial("50"); setDraftPartners(DEFAULT_PARTNERS);
+      setConfirmClear(false); setMessage("تم مسح كل البيانات.");
+    } catch (e) { setFormError(e instanceof Error ? e.message : "تعذر مسح البيانات"); }
+    finally { setSaving(false); }
+  }
+
+  return (
+    <div data-safe-area-inset-root dir="rtl" lang="ar" style={{ boxSizing: "border-box", paddingTop: "var(--safe-area-inset-top)", minHeight: "100dvh", background: "var(--paper)", color: "#000" }}>
+      <main style={{ maxWidth: 980, margin: "0 auto", padding: "16px 12px 40px" }}>
+        <p style={{ margin: "0 0 4px", fontSize: 14, color: "#555" }}>دفتر الدورة المشتركة</p>
+        <h1 style={{ fontSize: "clamp(24px, 6vw, 34px)", lineHeight: 1.25, margin: "0 0 18px", fontWeight: 900 }}>متابعة دورة الكتاكيت - السحب بالوزن</h1>
+
+        {loading && <p style={{ border: "1px solid #9a9a9a", padding: 12 }}>جارٍ تحميل البيانات المحفوظة…</p>}
+        {loadError && (
+          <div style={{ border: "1px solid #000", padding: 12, marginBottom: 16 }}>
+            <p style={{ margin: 0 }}>تعذر تحميل البيانات المحفوظة: {loadError}</p>
+            <button className="btn-ghost" style={{ marginTop: 10 }} onClick={() => { setLoading(true); reloadAll().then(() => setLoadError(null)).catch((e) => setLoadError(e.message)).finally(() => setLoading(false)); }}>إعادة المحاولة</button>
+          </div>
+        )}
+        {formError && <p role="alert" style={{ border: "1px solid #000", padding: 12, margin: "0 0 16px", fontWeight: 700 }}>{formError}</p>}
+        {message && <p role="status" style={{ border: "1px solid #9a9a9a", padding: 12, margin: "0 0 16px" }}>{message}</p>}
+
+        {/* 1 — البيانات الأساسية */}
+        <section style={{ borderTop: "2px solid #000", paddingTop: 14, marginBottom: 28 }}>
+          <h2 className="section-title">البيانات الأساسية</h2>
+          <label style={{ display: "block", marginTop: 16, fontWeight: 700 }} htmlFor="initial">العدد الابتدائي للكتاكيت</label>
+          <input id="initial" className="field" type="number" min="0" inputMode="numeric" value={draftInitial} onChange={(e) => setDraftInitial(e.target.value)} />
+          <p style={{ fontWeight: 700, margin: "18px 0 8px" }}>أسماء الشركاء</p>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            {draftPartners.map((name, i) => (
+              <div key={i}>
+                <label style={{ display: "block", fontSize: 14, color: "#555" }} htmlFor={`partner-${i}`}>الشريك {i + 1}</label>
+                <input id={`partner-${i}`} className="field" value={name} onChange={(e) => { const next = [...draftPartners]; next[i] = e.target.value; setDraftPartners(next); }} />
+              </div>
+            ))}
+          </div>
+          <button className="btn-primary" style={{ marginTop: 16, width: "100%" }} onClick={saveSettings} disabled={saving}>{saving ? "جارٍ الحفظ…" : "حفظ الأسماء"}</button>
+        </section>
+
+        {/* 2 — المصاريف */}
+        <section style={{ borderTop: "2px solid #000", paddingTop: 14, marginBottom: 28 }}>
+          <h2 className="section-title">جدول المصاريف</h2>
+          <div style={{ overflowX: "auto", marginTop: 14 }}>
+            <table className="ledger-table">
+              <thead><tr><th>اليوم</th><th>البند</th><th>المبلغ</th><th>مين دفع</th><th>حذف</th></tr></thead>
+              <tbody>
+                {expenses.length === 0 && <tr><td colSpan={5}>لا توجد مصاريف بعد.</td></tr>}
+                {expenses.map((x) => (
+                  <tr key={x.id}><td>{x.date}</td><td>{x.item}</td><td>{fmt(x.amount)}</td><td>{x.payer}</td><td><button className="btn-ghost" style={{ minHeight: 38, padding: "4px 10px" }} onClick={() => deleteRow("expenses", x.id)}>حذف</button></td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div style={{ border: "1px solid #9a9a9a", padding: 12, marginTop: 12 }}>
+            <p style={{ margin: "0 0 10px", fontWeight: 700 }}>إضافة مصروف</p>
+            <div className="form-grid">
+              <div><label className="sr-only" htmlFor="exp-date">تاريخ المصروف</label><input id="exp-date" className="field" type="date" value={expDate} onChange={(e) => setExpDate(e.target.value)} /></div>
+              <div><label className="sr-only" htmlFor="exp-item">البند</label><input id="exp-item" className="field" placeholder="البند" value={expItem} onChange={(e) => setExpItem(e.target.value)} /></div>
+              <div><label className="sr-only" htmlFor="exp-amount">المبلغ</label><input id="exp-amount" className="field" type="number" min="0" step="0.01" inputMode="decimal" placeholder="المبلغ" value={expAmount} onChange={(e) => setExpAmount(e.target.value)} /></div>
+              <div><label className="sr-only" htmlFor="exp-payer">مين دفع</label><select id="exp-payer" className="field" value={expPayer} onChange={(e) => setExpPayer(e.target.value)}>{partners.map((p) => <option key={p} value={p}>{p}</option>)}</select></div>
+            </div>
+            <button className="btn-primary" style={{ marginTop: 12, width: "100%" }} onClick={addExpense} disabled={saving}>إضافة</button>
+          </div>
+        </section>
+
+        {/* 3 — السحب بالوزن */}
+        <section style={{ borderTop: "2px solid #000", paddingTop: 14, marginBottom: 28 }}>
+          <h2 className="section-title">جدول السحب بالوزن</h2>
+          <div style={{ overflowX: "auto", marginTop: 14 }}>
+            <table className="ledger-table">
+              <thead><tr><th>اليوم</th><th>مين سحب</th><th>عدد الفراخ</th><th>الوزن بالكيلو</th><th>ملاحظة</th><th>حذف</th></tr></thead>
+              <tbody>
+                {withdrawals.length === 0 && <tr><td colSpan={6}>لا يوجد سحب بعد.</td></tr>}
+                {withdrawals.map((x) => (
+                  <tr key={x.id}><td>{x.date}</td><td>{x.person}</td><td>{fmtInt(x.count)}</td><td>{fmt(x.weight, 3)}</td><td>{x.note || "—"}</td><td><button className="btn-ghost" style={{ minHeight: 38, padding: "4px 10px" }} onClick={() => deleteRow("withdrawals", x.id)}>حذف</button></td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div style={{ border: "1px solid #9a9a9a", padding: 12, marginTop: 12 }}>
+            <p style={{ margin: "0 0 10px", fontWeight: 700 }}>إضافة سحب</p>
+            <div className="form-grid">
+              <div><label className="sr-only" htmlFor="w-date">تاريخ السحب</label><input id="w-date" className="field" type="date" value={wDate} onChange={(e) => setWDate(e.target.value)} /></div>
+              <div><label className="sr-only" htmlFor="w-person">مين سحب</label><select id="w-person" className="field" value={wPerson} onChange={(e) => setWPerson(e.target.value)}>{partners.map((p) => <option key={p} value={p}>{p}</option>)}</select></div>
+              <div><label className="sr-only" htmlFor="w-count">عدد الفراخ</label><input id="w-count" className="field" type="number" min="0" step="1" inputMode="numeric" placeholder="عدد الفراخ" value={wCount} onChange={(e) => setWCount(e.target.value)} /></div>
+              <div><label className="sr-only" htmlFor="w-weight">الوزن بالكيلو</label><input id="w-weight" className="field" type="number" min="0" step="0.001" inputMode="decimal" placeholder="الوزن بالكيلو" value={wWeight} onChange={(e) => setWWeight(e.target.value)} /></div>
+              <div style={{ gridColumn: "1 / -1" }}><label className="sr-only" htmlFor="w-note">ملاحظة</label><input id="w-note" className="field" placeholder="ملاحظة (اختياري)" value={wNote} onChange={(e) => setWNote(e.target.value)} /></div>
+            </div>
+            <button className="btn-primary" style={{ marginTop: 12, width: "100%" }} onClick={addWithdrawal} disabled={saving}>إضافة</button>
+          </div>
+        </section>
+
+        {/* 4 — النافق */}
+        <section style={{ borderTop: "2px solid #000", paddingTop: 14, marginBottom: 28 }}>
+          <h2 className="section-title">جدول النافق</h2>
+          <div style={{ overflowX: "auto", marginTop: 14 }}>
+            <table className="ledger-table">
+              <thead><tr><th>اليوم</th><th>العدد</th><th>ملاحظة</th><th>حذف</th></tr></thead>
+              <tbody>
+                {deaths.length === 0 && <tr><td colSpan={4}>لا يوجد نافق بعد.</td></tr>}
+                {deaths.map((x) => (
+                  <tr key={x.id}><td>{x.date}</td><td>{fmtInt(x.count)}</td><td>{x.note || "—"}</td><td><button className="btn-ghost" style={{ minHeight: 38, padding: "4px 10px" }} onClick={() => deleteRow("deaths", x.id)}>حذف</button></td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <div style={{ border: "1px solid #9a9a9a", padding: 12, marginTop: 12 }}>
+            <p style={{ margin: "0 0 10px", fontWeight: 700 }}>إضافة نافق</p>
+            <div className="form-grid">
+              <div><label className="sr-only" htmlFor="d-date">تاريخ النافق</label><input id="d-date" className="field" type="date" value={dDate} onChange={(e) => setDDate(e.target.value)} /></div>
+              <div><label className="sr-only" htmlFor="d-count">العدد</label><input id="d-count" className="field" type="number" min="0" step="1" inputMode="numeric" placeholder="العدد" value={dCount} onChange={(e) => setDCount(e.target.value)} /></div>
+              <div style={{ gridColumn: "1 / -1" }}><label className="sr-only" htmlFor="d-note">ملاحظة</label><input id="d-note" className="field" placeholder="ملاحظة (اختياري)" value={dNote} onChange={(e) => setDNote(e.target.value)} /></div>
+            </div>
+            <button className="btn-primary" style={{ marginTop: 12, width: "100%" }} onClick={addDeath} disabled={saving}>إضافة</button>
+          </div>
+        </section>
+
+        {/* 5 — ملخص */}
+        <section style={{ borderTop: "2px solid #000", paddingTop: 14, marginBottom: 28 }}>
+          <h2 className="section-title">ملخص الدورة</h2>
+          <table className="summary-table" style={{ marginTop: 14 }}>
+            <tbody>
+              <tr><td>إجمالي المصاريف</td><td>{fmt(totals.totalExpenses)}</td></tr>
+              <tr><td>إجمالي الوزن المسحوب</td><td>{fmt(totals.totalWeight, 3)} كيلو</td></tr>
+              <tr><td>إجمالي النافق</td><td>{fmtInt(totals.totalDead)} فرخة</td></tr>
+              <tr><td>الفراخ المتبقية</td><td>{fmtInt(totals.remaining)} فرخة</td></tr>
+              <tr><td>تكلفة الكيلو</td><td>{fmt(totals.costPerKg)}</td></tr>
+            </tbody>
+          </table>
+          <p style={{ fontSize: 15, color: "#555", margin: "10px 0 0" }}>الفراخ المتبقية = الابتدائي ({fmtInt(initialCount)}) − المسحوب ({fmtInt(totals.totalWithdrawn)}) − النافق ({fmtInt(totals.totalDead)})</p>
+        </section>
+
+        {/* 6 — التسوية */}
+        <section style={{ borderTop: "2px solid #000", paddingTop: 14, marginBottom: 28 }}>
+          <h2 className="section-title">جدول التسوية لكل فرد</h2>
+          <div style={{ overflowX: "auto", marginTop: 14 }}>
+            <table className="ledger-table">
+              <thead><tr><th>الاسم</th><th>دفع كام</th><th>وزن سحبه</th><th>تكلفته عليه</th><th>الفرق</th></tr></thead>
+              <tbody>
+                {settlement.map((r) => (
+                  <tr key={r.name}>
+                    <td><strong>{r.name}</strong></td>
+                    <td>{fmt(r.paid)}</td>
+                    <td>{fmt(r.weight, 3)} كيلو</td>
+                    <td>{fmt(r.cost)}</td>
+                    <td>{fmt(Math.abs(r.diff))} {r.diff > 0 ? "ليه" : r.diff < 0 ? "عليه" : "متساوي"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p style={{ fontSize: 15, color: "#555", margin: "10px 0 0" }}>الفرق = دفع − تكلفة. “ليه” يعني له فلوس، و“عليه” يعني عليه فلوس.</p>
+        </section>
+
+        <section style={{ borderTop: "2px solid #000", paddingTop: 14 }}>
+          {!confirmClear ? (
+            <button className="btn-danger" style={{ width: "100%" }} onClick={() => setConfirmClear(true)}>مسح الكل</button>
+          ) : (
+            <div style={{ border: "1px solid #000", padding: 12 }}>
+              <p style={{ margin: "0 0 12px", fontWeight: 700 }}>هل أنت متأكد؟ سيتم مسح كل المصاريف والسحب والنافق والبيانات الأساسية.</p>
+              <div style={{ display: "flex", gap: 10 }}>
+                <button className="btn-primary" style={{ flex: 1 }} onClick={clearAll} disabled={saving}>{saving ? "جارٍ المسح…" : "نعم، امسح الكل"}</button>
+                <button className="btn-ghost" style={{ flex: 1 }} onClick={() => setConfirmClear(false)}>إلغاء</button>
+              </div>
+            </div>
+          )}
+        </section>
+      </main>
+    </div>
+  );
+}
