@@ -1,5 +1,18 @@
 {
-  "settings": [],
+  "settings": [
+    {
+      "id": "settings-1797372665599-m8s0lr",
+      "value": {
+        "initialCount": 50,
+        "partners": [
+          "بابا",
+          "الاء",
+          "محمود",
+          "محمد"
+        ]
+      }
+    }
+  ],
   "expenses": [],
   "withdrawals": [],
   "deaths": []
