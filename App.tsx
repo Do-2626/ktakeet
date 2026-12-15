@@ -6,41 +6,126 @@ type Death = { id: string; date: string; count: number; note: string };
 
 type SettingsValue = { initialCount: number; partners: string[] };
 
-async function callApi(action: string, args: Record<string, unknown>) {
-  const storageKey = `rtl50:${String(args.collection || "")}`;
-  const readRecords = (): Array<{ id: string; value: unknown }> => {
-    try {
-      return JSON.parse(localStorage.getItem(storageKey) || "[]");
-    } catch {
-      return [];
-    }
-  };
-  const writeRecords = (records: Array<{ id: string; value: unknown }>) => {
-    localStorage.setItem(storageKey, JSON.stringify(records));
-  };
+type StoredRecord = { id: string; value: unknown };
+type DataDocument = Record<string, StoredRecord[]>;
 
-  if (action === "records.list") {
-    return { records: readRecords() };
+const GITHUB_REPOSITORY = "Do-2626/ktakeet";
+const DATA_FILE_PATH = "data/records.json";
+const ALLOWED_COLLECTIONS = new Set(["settings", "expenses", "withdrawals", "deaths"]);
+const EMPTY_DOCUMENT: DataDocument = { settings: [], expenses: [], withdrawals: [], deaths: [] };
+let githubAccessToken: string | null = null;
+
+function setGitHubAccessToken(token: string | null) {
+  githubAccessToken = token;
+}
+
+async function getDataDocument() {
+  if (!githubAccessToken) throw new Error("أدخل رمز GitHub للاتصال بالمستودع.");
+
+  const response = await fetch(
+    `https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/${DATA_FILE_PATH}?ref=main`,
+    {
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${githubAccessToken}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    },
+  );
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = result?.message || `HTTP ${response.status}`;
+    throw new Error(`تعذر قراءة ملف البيانات من GitHub: ${detail}`);
   }
+  if (!result?.content || !result?.sha) throw new Error("ملف البيانات في GitHub غير صالح.");
+
+  try {
+    const binary = atob(result.content.replace(/\s/g, ""));
+    const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("بيانات غير صالحة");
+    }
+    const document = parsed as Record<string, unknown>;
+    for (const collection of ALLOWED_COLLECTIONS) {
+      const records = document[collection];
+      if (records !== undefined && (!Array.isArray(records) || records.some(
+        (record) => typeof record !== "object" || record === null || typeof record.id !== "string" || !("value" in record),
+      ))) {
+        throw new Error("بيانات غير صالحة");
+      }
+    }
+    return { document: { ...EMPTY_DOCUMENT, ...document }, sha: result.sha as string };
+  } catch {
+    throw new Error("تعذر قراءة JSON داخل ملف البيانات في GitHub.");
+  }
+}
+
+function encodeBase64(value: string) {
+  const bytes = new TextEncoder().encode(value);
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+  }
+  return btoa(binary);
+}
+
+async function callApi(action: string, args: Record<string, unknown>) {
+  const collection = String(args.collection || "");
+  if (!ALLOWED_COLLECTIONS.has(collection)) throw new Error("نوع البيانات المطلوب غير مدعوم.");
+
+  const { document, sha } = await getDataDocument();
+  const records = document[collection] || [];
+  if (action === "records.list") return { records };
+
+  let result: StoredRecord | { id: string };
   if (action === "records.create") {
-    const records = readRecords();
     const id = String(args.idempotency_key || uid("record"));
-    const record = { id, value: args.value };
-    writeRecords([...records, record]);
-    return record;
-  }
-  if (action === "records.replace") {
-    const records = readRecords();
+    const existing = records.find((record) => record.id === id);
+    if (existing) {
+      result = existing;
+    } else {
+      const created = { id, value: args.value };
+      document[collection] = [...records, created];
+      result = created;
+    }
+  } else if (action === "records.replace") {
     const id = String(args.id);
-    writeRecords(records.map((record) => record.id === id ? { id, value: args.value } : record));
-    return { id, value: args.value };
-  }
-  if (action === "records.delete") {
+    if (!records.some((record) => record.id === id)) throw new Error("السجل المطلوب تعديله غير موجود.");
+    document[collection] = records.map((record) => record.id === id ? { id, value: args.value } : record);
+    result = { id, value: args.value };
+  } else if (action === "records.delete") {
     const id = String(args.id);
-    writeRecords(readRecords().filter((record) => record.id !== id));
-    return { id };
+    document[collection] = records.filter((record) => record.id !== id);
+    result = { id };
+  } else {
+    throw new Error("عملية غير مدعومة.");
   }
-  throw new Error("عملية غير مدعومة");
+
+  const response = await fetch(
+    `https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/${DATA_FILE_PATH}`,
+    {
+      method: "PUT",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${githubAccessToken}`,
+        "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+      body: JSON.stringify({
+        message: "Update ledger data",
+        content: encodeBase64(`${JSON.stringify(document, null, 2)}\n`),
+        sha,
+        branch: "main",
+      }),
+    },
+  );
+  const saved = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = saved?.message || `HTTP ${response.status}`;
+    throw new Error(`تعذر حفظ البيانات في GitHub: ${detail}`);
+  }
+  return result;
 }
 
 function today() {
@@ -67,6 +152,8 @@ const DEFAULT_PARTNERS = ["بابا", "الام", "محمود", "محمد"];
 export default function App() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [githubConnected, setGitHubConnected] = useState(false);
+  const [tokenDraft, setTokenDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
@@ -98,6 +185,42 @@ export default function App() {
 
   const [confirmClear, setConfirmClear] = useState(false);
 
+  async function connectToGitHub() {
+    const token = tokenDraft.trim();
+    if (!token) {
+      setLoadError("أدخل رمز GitHub أولًا.");
+      return;
+    }
+
+    setGitHubAccessToken(token);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      await reloadAll();
+      setGitHubConnected(true);
+      setTokenDraft("");
+    } catch (error) {
+      setGitHubAccessToken(null);
+      setLoadError(error instanceof Error ? error.message : "تعذر الاتصال بـ GitHub.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function disconnectFromGitHub() {
+    setGitHubAccessToken(null);
+    setGitHubConnected(false);
+    setLoadError(null);
+    setSettingsId(null);
+    setInitialCount(50);
+    setPartners(DEFAULT_PARTNERS);
+    setDraftInitial("50");
+    setDraftPartners(DEFAULT_PARTNERS);
+    setExpenses([]);
+    setWithdrawals([]);
+    setDeaths([]);
+  }
+
   async function reloadAll() {
     const [s, e, w, d] = await Promise.all([
       callApi("records.list", { collection: "settings" }),
@@ -123,18 +246,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    let alive = true;
-    (async () => {
-      try {
-        await reloadAll();
-        if (alive) setLoadError(null);
-      } catch (err) {
-        if (alive) setLoadError(err instanceof Error ? err.message : "تعذر تحميل البيانات");
-      } finally {
-        if (alive) setLoading(false);
-      }
-    })();
-    return () => { alive = false; };
+    setLoading(false);
   }, []);
 
   const totals = useMemo(() => {
@@ -263,16 +375,38 @@ export default function App() {
         <p style={{ margin: "0 0 4px", fontSize: 14, color: "#555" }}>دفتر الدورة المشتركة</p>
         <h1 style={{ fontSize: "clamp(24px, 6vw, 34px)", lineHeight: 1.25, margin: "0 0 18px", fontWeight: 900 }}>متابعة دورة الكتاكيت - السحب بالوزن</h1>
 
+        <section style={{ border: "1px solid #9a9a9a", padding: 12, marginBottom: 16 }}>
+          {githubConnected ? (
+            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <p style={{ margin: 0 }}>متصل بـ GitHub؛ تتم مزامنة البيانات مع المستودع.</p>
+              <button className="btn-ghost" onClick={disconnectFromGitHub}>قطع الاتصال</button>
+            </div>
+          ) : (
+            <>
+              <h2 className="section-title">الاتصال بمستودع GitHub</h2>
+              <p style={{ margin: "8px 0" }}>أنشئ Fine-grained personal access token للمستودع <strong>Do-2626/ktakeet</strong>، مع صلاحية <strong>Contents: Read and write</strong> فقط.</p>
+              <p style={{ margin: "8px 0" }}>
+                <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noreferrer">إنشاء رمز وصول محدود الصلاحيات</a>
+              </p>
+              <label htmlFor="github-token" style={{ display: "block", fontWeight: 700, marginTop: 12 }}>رمز GitHub</label>
+              <input id="github-token" className="field" type="password" autoComplete="off" value={tokenDraft} onChange={(event) => setTokenDraft(event.target.value)} placeholder="github_pat_…" />
+              <p style={{ margin: "8px 0", fontSize: 14, color: "#555" }}>لن يُحفظ الرمز في المتصفح، ويُمسح عند تحديث الصفحة. تنبيه: المستودع عام، لذا ملف البيانات نفسه سيكون مقروءًا للعامة.</p>
+              <button className="btn-primary" style={{ width: "100%" }} onClick={connectToGitHub} disabled={loading}>{loading ? "جارٍ الاتصال…" : "اتصال وتحميل البيانات"}</button>
+            </>
+          )}
+        </section>
+
         {loading && <p style={{ border: "1px solid #9a9a9a", padding: 12 }}>جارٍ تحميل البيانات المحفوظة…</p>}
         {loadError && (
           <div style={{ border: "1px solid #000", padding: 12, marginBottom: 16 }}>
             <p style={{ margin: 0 }}>تعذر تحميل البيانات المحفوظة: {loadError}</p>
-            <button className="btn-ghost" style={{ marginTop: 10 }} onClick={() => { setLoading(true); reloadAll().then(() => setLoadError(null)).catch((e) => setLoadError(e.message)).finally(() => setLoading(false)); }}>إعادة المحاولة</button>
+            {githubConnected && <button className="btn-ghost" style={{ marginTop: 10 }} onClick={() => { setLoading(true); reloadAll().then(() => setLoadError(null)).catch((e) => setLoadError(e.message)).finally(() => setLoading(false)); }}>إعادة المحاولة</button>}
           </div>
         )}
         {formError && <p role="alert" style={{ border: "1px solid #000", padding: 12, margin: "0 0 16px", fontWeight: 700 }}>{formError}</p>}
         {message && <p role="status" style={{ border: "1px solid #9a9a9a", padding: 12, margin: "0 0 16px" }}>{message}</p>}
 
+        <fieldset disabled={!githubConnected} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
         {/* 1 — البيانات الأساسية */}
         <section style={{ borderTop: "2px solid #000", paddingTop: 14, marginBottom: 28 }}>
           <h2 className="section-title">البيانات الأساسية</h2>
@@ -418,6 +552,7 @@ export default function App() {
             </div>
           )}
         </section>
+        </fieldset>
       </main>
     </div>
   );
