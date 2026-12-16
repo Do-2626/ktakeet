@@ -13,7 +13,17 @@
       }
     }
   ],
-  "expenses": [],
+  "expenses": [
+    {
+      "id": "expense-1797400306284-g26kee",
+      "value": {
+        "date": "2026-12-16",
+        "item": "كتاكيت",
+        "amount": 600,
+        "payer": "بابا"
+      }
+    }
+  ],
   "withdrawals": [],
   "deaths": []
 }
