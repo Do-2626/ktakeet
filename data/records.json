@@ -22,6 +22,15 @@
         "amount": 600,
         "payer": "بابا"
       }
+    },
+    {
+      "id": "expense-1798471477569-3dgsfn",
+      "value": {
+        "date": "2026-12-16",
+        "item": "كتاكيت",
+        "amount": 200,
+        "payer": "الاء"
+      }
     }
   ],
   "withdrawals": [],
